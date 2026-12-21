@@ -9,7 +9,8 @@ Price sources, all keyed by Scryfall card id so matching is exact
                       prices.usd / usd_foil  -> TCGplayer market price (USD)
   Mana Pool           /api/v1/prices/singles -> Mana Pool market price (USD)
   Card Kingdom        /api/v2/pricelist      -> Card Kingdom cash buylist offer (USD)
-  Cardmarket          daily price guide      -> fills Cardmarket prices Scryfall is missing
+  Cardmarket          daily price guide      -> fills Cardmarket prices Scryfall is missing, and the cheapest
+                                                listing per finish, a floor under a stale trend
   CardConduit         estimated from the above; the real offer is pulled per card on request
 
 Stdlib only. Run `python3 mtg_arb.py --help` for options, or `python3 app.py`
@@ -217,7 +218,8 @@ def cm_premium(released, fin):
 
 
 def get_cardmarket_guide(refresh=False):
-    """Cardmarket's own daily downloads (cached per UTC day) as {idProduct: {finish: trend EUR, "exp": idExpansion}}.
+    """Cardmarket's own daily downloads (cached per UTC day) as
+    {idProduct: {finish: trend EUR, "low": {finish: cheapest listing EUR}, "exp": idExpansion}}.
 
     The price guide fills Cardmarket prices Scryfall lacks, e.g. Secret Lair "★" foils that Scryfall lists as
     their own printing but Cardmarket sells as the foil of the regular product. The product list gives each
@@ -238,7 +240,8 @@ def get_cardmarket_guide(refresh=False):
     with open(files["cmguide"], encoding="utf-8") as f:
         data = json.load(f)
     for g in data.get("priceGuides", []):
-        out.setdefault(g["idProduct"], {}).update(nonfoil=g.get("trend") or None, foil=g.get("trend-foil") or None)
+        out.setdefault(g["idProduct"], {}).update(nonfoil=g.get("trend") or None, foil=g.get("trend-foil") or None,
+                                                  low={"nonfoil": g.get("low") or None, "foil": g.get("low-foil") or None})
     return out, data.get("createdAt", "")
 
 
@@ -281,6 +284,9 @@ def load_candidates(path, manapool=None, cardkingdom=None, cmguide=None):
     def guide_eur(pid, fin):
         return (cmguide.get(pid) or {}).get("foil" if fin == "etched" else fin) or 0
 
+    def guide_low(pid, fin):
+        return ((cmguide.get(pid) or {}).get("low") or {}).get("foil" if fin == "etched" else fin) or 0
+
     def add(c, fin, eur, pid, cm_note=""):
         uk = FINISHES[fin][1]
         tcg = float((c.get("prices") or {}).get(uk) or 0) or None
@@ -293,6 +299,11 @@ def load_candidates(path, manapool=None, cardkingdom=None, cmguide=None):
         uris = c.get("purchase_uris") or {}
         small, normal = card_images(c)
         prem = cm_premium(c.get("released_at", ""), fin)
+        # A thinly traded finish can keep a trend far below anything on offer (Teferi, Who Slows the Sunset DBL
+        # foil, Dec 2026: trend 2.54, cheapest foil 16.90, 30-day foil average 24.20); nothing is bought for less
+        # than the cheapest listing of that finish, so that is the floor.
+        low = guide_low(pid, fin)
+        est = max(eur * (1 + prem), low)
         out.append({
             "id": c["id"],
             "name": c["name"],
@@ -304,9 +315,11 @@ def load_candidates(path, manapool=None, cardkingdom=None, cmguide=None):
             "stamp": next((STAMPS[t] for t in STAMPS if t in (c.get("promo_types") or [])), ""),
             "rarity": c.get("rarity", ""),
             "released_at": c.get("released_at", ""),
-            "eur": eur * (1 + prem),  # estimated English NM price: what buying costs
+            "eur": est,  # estimated English NM price: what buying costs
             "cm_trend": eur,  # Cardmarket's own trend, all languages and conditions
             "cm_premium": prem,
+            "cm_low": low or None,  # cheapest Cardmarket listing of this finish, any language and condition
+            "cm_floored": est > eur * (1 + prem),  # trend below cheapest listing, so priced at that listing
             "tcg": tcg,
             # TCGplayer market for every finish of this printing, so the UI can warn about foil/non-foil mix-ups
             "tcg_finishes": {f: float(v) for f, (_, k) in FINISHES.items() if (v := (c.get("prices") or {}).get(k))},
